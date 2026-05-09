@@ -28,6 +28,7 @@ OUT_DIR="${REPO_ROOT}/multi-tenants"
 TENANTS="${TENANTS:-}"
 SUFFIX="${SUFFIX:-team}"
 BASE_DOMAIN="${BASE_DOMAIN:-network.ovncr.vn}"
+DOWNLOAD_HOST="${DOWNLOAD_HOST:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
 
 if [[ -z "${TENANTS}" ]]; then
@@ -40,6 +41,9 @@ fi
 
 SUFFIX="$(read_default "Nhap suffix (default: ${SUFFIX}): " "${SUFFIX}")"
 BASE_DOMAIN="$(read_default "Nhap base domain (default: ${BASE_DOMAIN}): " "${BASE_DOMAIN}")"
+if [[ -z "${DOWNLOAD_HOST}" ]]; then
+  DOWNLOAD_HOST="$(read_default "Nhap download host (default: download.${BASE_DOMAIN}): " "download.${BASE_DOMAIN}")"
+fi
 if [[ -z "${ACME_EMAIL}" ]]; then
   ACME_EMAIL="$(read_default "Nhap ACME email (de trong neu muon tu sua sau): " "")"
 fi
@@ -258,6 +262,7 @@ services:
       - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
     labels:
       - "traefik.enable=true"
+      - "traefik.http.routers.scripts.rule=Host(\`${DOWNLOAD_HOST}\`)"
       - "traefik.http.routers.scripts.entrypoints=websecure"
       - "traefik.http.routers.scripts.tls.certresolver=letsencrypt"
       - "traefik.http.services.scripts.loadbalancer.server.port=80"
@@ -271,7 +276,6 @@ for i in $(seq 1 "${TENANTS}"); do
   hs_host="headscale-${tenant}.${BASE_DOMAIN}"
   hp_host="headplane-${tenant}.${BASE_DOMAIN}"
   tn_domain="tailnet-${tenant}.${BASE_DOMAIN}"
-  dl_host="download-${tenant}.${BASE_DOMAIN}"
   login_server="https://${hs_host}"
 
   tenant_dir="${OUT_DIR}/tenants/${tenant}"
@@ -425,20 +429,6 @@ EOF
       - "traefik.http.routers.${hp_container}.entrypoints=websecure"
       - "traefik.http.routers.${hp_container}.tls.certresolver=letsencrypt"
       - "traefik.http.services.${hp_container}.loadbalancer.server.port=3000"
-
-  download-${tenant}:
-    image: nginx:alpine
-    container_name: download-${tenant}
-    restart: unless-stopped
-    volumes:
-      - ./scripts-root/${tenant}:/usr/share/nginx/html:ro
-      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
-    labels:
-      - "traefik.enable=true"
-      - "traefik.http.routers.download-${tenant}.rule=Host(\`${dl_host}\`)"
-      - "traefik.http.routers.download-${tenant}.entrypoints=websecure"
-      - "traefik.http.routers.download-${tenant}.tls.certresolver=letsencrypt"
-      - "traefik.http.services.download-${tenant}.loadbalancer.server.port=80"
 EOF
 done
 
@@ -464,10 +454,9 @@ for i in $(seq 1 "${TENANTS}"); do
   tenant="${SUFFIX}-${i}"
   hs_container="headscale-${tenant}"
   hp_container="headplane-${tenant}"
-  dl_container="download-${tenant}"
 
   bad=0
-  for c in "${hs_container}" "${hp_container}" "${dl_container}"; do
+  for c in "${hs_container}" "${hp_container}"; do
     st="$(docker inspect -f '{{.State.Status}}' "${c}" 2>/dev/null || echo "missing")"
     if [[ "${st}" != "running" ]]; then
       bad=1
