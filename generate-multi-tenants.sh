@@ -10,6 +10,12 @@ log_info() { printf "%s[INFO]%s %s\n" "$GREEN" "$NC" "$*"; }
 log_warn() { printf "%s[WARN]%s %s\n" "$YELLOW" "$NC" "$*"; }
 log_err() { printf "%s[ERR ]%s %s\n" "$RED" "$NC" "$*"; }
 
+if ! command -v jq >/dev/null 2>&1; then
+  log_warn "Chua co 'jq' - dang cai dat..."
+  apt-get update -o Acquire::Languages=none
+  apt-get install -y jq
+fi
+
 read_default() {
   local prompt="$1"
   local def="$2"
@@ -61,6 +67,14 @@ if [[ -d "${OUT_DIR}" ]]; then
   else
     log_info "Khong clear. Se overwrite file config (compose/config/scripts) trong multi-tenants/."
   fi
+fi
+
+# If we keep existing setup, reuse previous secrets to avoid breaking existing Postgres data.
+if [[ -d "${OUT_DIR}" ]] && [[ "${local_clear:-No}" != "Yes" ]] && [[ -f "${OUT_DIR}/.env" ]]; then
+  # shellcheck disable=SC1090
+  set -a
+  source "${OUT_DIR}/.env"
+  set +a
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -168,6 +182,8 @@ DBLIST="${OUT_DIR}/pgbouncer/databases.ini"
   done
 } > "${DBLIST}"
 
+# Generate a single pgbouncer.ini that already includes databases.
+# This avoids writing to /etc/pgbouncer/pgbouncer.ini inside container (often read-only).
 cat > "${OUT_DIR}/pgbouncer/pgbouncer.ini" <<'EOF'
 [pgbouncer]
 listen_addr = 0.0.0.0
@@ -190,6 +206,12 @@ log_connections = 0
 log_disconnections = 0
 verbose = 0
 EOF
+
+{
+  echo ""
+  echo "[databases]"
+  cat "${DBLIST}"
+} >> "${OUT_DIR}/pgbouncer/pgbouncer.ini"
 
 # Compose skeleton.
 COMPOSE="${OUT_DIR}/compose.yml"
@@ -248,8 +270,6 @@ services:
     volumes:
       - ./pgbouncer/pgbouncer.ini:/etc/pgbouncer/pgbouncer.ini:ro
       - ./pgbouncer/userlist.txt:/etc/pgbouncer/userlist.txt:ro
-      - ./pgbouncer/databases.ini:/etc/pgbouncer/databases.ini:ro
-    command: ["/bin/sh", "-lc", "cat /etc/pgbouncer/databases.ini >> /etc/pgbouncer/pgbouncer.ini && exec /entrypoint.sh /etc/pgbouncer/pgbouncer.ini"]
     ports:
       - "6432:6432"
 
@@ -285,6 +305,7 @@ for i in $(seq 1 "${TENANTS}"); do
   mkdir -p "${tenant_dir}/headplane/data"
 
   # headscale config (postgres via pgbouncer, policy in DB).
+  db_name="hs_${SUFFIX}_${i}"
   cat > "${tenant_dir}/headscale/config.yaml" <<EOF
 server_url: ${login_server}
 listen_addr: 0.0.0.0:8080
@@ -300,7 +321,7 @@ database:
   postgres:
     host: pgbouncer
     port: 6432
-    name: hs_${tenant}
+    name: ${db_name}
     user: ${POSTGRES_USER}
     pass: ${POSTGRES_PASSWORD}
     max_open_conns: 5
@@ -447,7 +468,116 @@ fi
 log_info "Dang chay: docker compose up -d"
 docker compose -f "${COMPOSE}" -p "multi-tenants" up -d
 
-log_info "Dang verify containers..."
+VERIFY_LOG="${OUT_DIR}/results/verify.log"
+chmod 600 "${VERIFY_LOG}" 2>/dev/null || true
+
+log_info "Dang verify (doi headplane healthy truoc khi bootstrap)..."
+
+wait_for_running() {
+  local c="$1"
+  local timeout_s="${2:-180}"
+  local tenant="${3:-}"
+  local log_file="${4:-}"
+  local start now st elapsed last_report
+  start="$(date +%s)"
+  last_report=-10
+  while true; do
+    st="$(docker inspect -f '{{.State.Status}}' "${c}" 2>/dev/null || echo "missing")"
+    if [[ "${st}" == "running" ]]; then
+      return 0
+    fi
+    now="$(date +%s)"
+    elapsed=$(( now - start ))
+    if (( elapsed - last_report >= 10 )); then
+      last_report="${elapsed}"
+      if [[ -n "${tenant}" ]]; then
+        log_info "[${tenant}] Dang doi ${c} running... (${elapsed}s)"
+      else
+        log_info "Dang doi ${c} running... (${elapsed}s)"
+      fi
+      if [[ -n "${log_file}" ]]; then
+        echo "[INFO] ${tenant:-?}: waiting ${c} running (${elapsed}s), status=${st}" >> "${log_file}"
+      fi
+    fi
+    if (( elapsed >= timeout_s )); then
+      return 1
+    fi
+    sleep 2
+  done
+}
+
+wait_for_health_or_http() {
+  local c="$1"
+  local url="$2"
+  local timeout_s="${3:-300}"
+  local tenant="${4:-}"
+  local log_file="${5:-}"
+  local start now hs elapsed last_report
+  start="$(date +%s)"
+  last_report=-10
+  while true; do
+    hs="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "${c}" 2>/dev/null || true)"
+    if [[ "${hs}" == "healthy" ]]; then
+      return 0
+    fi
+    # Some images may not expose Docker HEALTHCHECK; fall back to HTTP probe.
+    if [[ -z "${hs}" ]]; then
+      if docker exec -i "${c}" sh -lc "curl -fsS '${url}' >/dev/null 2>&1 || wget -qO- '${url}' >/dev/null 2>&1" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    now="$(date +%s)"
+    elapsed=$(( now - start ))
+    if (( elapsed - last_report >= 10 )); then
+      last_report="${elapsed}"
+      if [[ -n "${tenant}" ]]; then
+        log_info "[${tenant}] Dang doi ${c} healthy... (${elapsed}s) health='${hs:-none}'"
+      else
+        log_info "Dang doi ${c} healthy... (${elapsed}s) health='${hs:-none}'"
+      fi
+      if [[ -n "${log_file}" ]]; then
+        echo "[INFO] ${tenant:-?}: waiting ${c} healthy (${elapsed}s), docker_health=${hs:-none}, url=${url}" >> "${log_file}"
+      fi
+    fi
+    if (( elapsed >= timeout_s )); then
+      return 1
+    fi
+    sleep 3
+  done
+}
+
+wait_for_headscale_ready() {
+  local c="$1"
+  local timeout_s="${2:-180}"
+  local tenant="${3:-}"
+  local log_file="${4:-}"
+  local start now elapsed last_report
+  start="$(date +%s)"
+  last_report=-10
+  while true; do
+    if docker exec -i "${c}" headscale version >/dev/null 2>&1; then
+      return 0
+    fi
+    now="$(date +%s)"
+    elapsed=$(( now - start ))
+    if (( elapsed - last_report >= 10 )); then
+      last_report="${elapsed}"
+      if [[ -n "${tenant}" ]]; then
+        log_info "[${tenant}] Dang doi headscale ready... (${elapsed}s)"
+      else
+        log_info "Dang doi headscale ready... (${elapsed}s)"
+      fi
+      if [[ -n "${log_file}" ]]; then
+        echo "[INFO] ${tenant:-?}: waiting headscale ready (${elapsed}s), container=${c}" >> "${log_file}"
+      fi
+    fi
+    if (( elapsed >= timeout_s )); then
+      return 1
+    fi
+    sleep 2
+  done
+}
+
 ok_tenants=()
 bad_tenants=()
 for i in $(seq 1 "${TENANTS}"); do
@@ -455,20 +585,43 @@ for i in $(seq 1 "${TENANTS}"); do
   hs_container="headscale-${tenant}"
   hp_container="headplane-${tenant}"
 
-  bad=0
-  for c in "${hs_container}" "${hp_container}"; do
-    st="$(docker inspect -f '{{.State.Status}}' "${c}" 2>/dev/null || echo "missing")"
-    if [[ "${st}" != "running" ]]; then
-      bad=1
-    fi
-  done
-  if [[ "${bad}" -eq 1 ]]; then
+  {
+    echo "=== verify ${tenant} ==="
+    echo "timestamp: $(date -Is)"
+    echo ""
+  } >> "${VERIFY_LOG}"
+
+  if ! wait_for_running "${hs_container}" 180 "${tenant}" "${VERIFY_LOG}"; then
     bad_tenants+=("${tenant}")
-    log_err "Tenant ${tenant} bi loi (container khong running)."
-  else
-    ok_tenants+=("${tenant}")
-    log_info "Tenant ${tenant} OK."
+    log_err "Tenant ${tenant} loi: ${hs_container} khong running sau 180s"
+    echo "[ERR ] ${tenant}: ${hs_container} not running after 180s" >> "${VERIFY_LOG}"
+    continue
   fi
+  if ! wait_for_running "${hp_container}" 180 "${tenant}" "${VERIFY_LOG}"; then
+    bad_tenants+=("${tenant}")
+    log_err "Tenant ${tenant} loi: ${hp_container} khong running sau 180s"
+    echo "[ERR ] ${tenant}: ${hp_container} not running after 180s" >> "${VERIFY_LOG}"
+    continue
+  fi
+
+  if ! wait_for_headscale_ready "${hs_container}" 180 "${tenant}" "${VERIFY_LOG}"; then
+    bad_tenants+=("${tenant}")
+    log_err "Tenant ${tenant} loi: headscale chua san sang (docker exec headscale version timeout)"
+    echo "[ERR ] ${tenant}: headscale not ready after 180s" >> "${VERIFY_LOG}"
+    continue
+  fi
+
+  # Headplane health: prefer Docker HEALTHCHECK, fallback to HTTP endpoint.
+  if ! wait_for_health_or_http "${hp_container}" "http://127.0.0.1:3000/admin/healthz" 300 "${tenant}" "${VERIFY_LOG}"; then
+    bad_tenants+=("${tenant}")
+    log_err "Tenant ${tenant} loi: headplane chua healthy sau 300s"
+    echo "[ERR ] ${tenant}: headplane not healthy after 300s" >> "${VERIFY_LOG}"
+    continue
+  fi
+
+  ok_tenants+=("${tenant}")
+  log_info "Tenant ${tenant} healthy."
+  echo "[INFO] ${tenant}: healthy" >> "${VERIFY_LOG}"
 done
 
 if [[ "${#bad_tenants[@]}" -gt 0 ]]; then
@@ -481,13 +634,19 @@ for tenant in "${ok_tenants[@]}"; do
   out_file="${OUT_DIR}/results/${tenant}.txt"
   chmod 600 "${out_file}" 2>/dev/null || true
 
-  {
+  (
+    set +e
+    exec > >(tee -a "${out_file}") 2>&1
     echo "=== ${tenant} ==="
     echo "timestamp: $(date -Is)"
     echo ""
 
     echo "## apikeys create"
-    docker exec -i "${hs_container}" headscale apikeys create 2>&1
+    if docker exec -i "${hs_container}" headscale apikeys create; then
+      log_info "[${tenant}] apikeys create OK"
+    else
+      log_err "[${tenant}] apikeys create FAIL"
+    fi
     echo ""
 
     echo "## users create admin -d Admin -o json"
@@ -495,7 +654,12 @@ for tenant in "${ok_tenants[@]}"; do
     echo "${user_json}"
     echo ""
 
-    user_id="$(printf "%s" "${user_json}" | python3 -c 'import json,sys; import re; s=sys.stdin.read().strip();\ntry:\n  print(json.loads(s).get(\"id\",\"\"))\nexcept Exception:\n  m=re.search(r\"\\\"id\\\"\\s*:\\s*(\\d+)\", s)\n  print(m.group(1) if m else \"\")' )"
+    user_id="$(
+      printf "%s" "${user_json}" \
+        | sed -n '/^{/,/^}/p' \
+        | jq -r 'try .id // empty' 2>/dev/null \
+        | head -n 1
+    )"
     if [[ -z "${user_id}" ]]; then
       echo "WARN: khong parse duoc user_id; bo qua preauthkeys"
       echo ""
@@ -504,20 +668,76 @@ for tenant in "${ok_tenants[@]}"; do
       echo ""
 
       echo "## preauthkeys create (gateway)"
-      docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:gateway --reusable 2>&1
+      if docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:gateway --reusable; then
+        log_info "[${tenant}] preauthkeys gateway OK"
+      else
+        log_err "[${tenant}] preauthkeys gateway FAIL"
+      fi
       echo ""
 
       echo "## preauthkeys create (workspace)"
-      docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:workspace --reusable 2>&1
+      if docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:workspace --reusable; then
+        log_info "[${tenant}] preauthkeys workspace OK"
+      else
+        log_err "[${tenant}] preauthkeys workspace FAIL"
+      fi
       echo ""
     fi
 
     echo "## policy set -f /etc/headscale/ACL.json"
-    docker exec -i "${hs_container}" headscale policy set -f /etc/headscale/ACL.json 2>&1
+    if docker exec -i "${hs_container}" headscale policy set -f /etc/headscale/ACL.json; then
+      log_info "[${tenant}] policy set OK"
+    else
+      log_err "[${tenant}] policy set FAIL"
+    fi
     echo ""
-  } > "${out_file}"
+  )
 
   log_info "Da luu ket qua bootstrap: ${out_file}"
 done
 
 log_info "Hoan tat."
+
+SUMMARY_FILE="${OUT_DIR}/results/all-tenants.txt"
+chmod 600 "${SUMMARY_FILE}" 2>/dev/null || true
+{
+  echo "=== multi-tenants summary ==="
+  echo "timestamp: $(date -Is)"
+  echo "tenants: ${TENANTS}"
+  echo "suffix: ${SUFFIX}"
+  echo "base_domain: ${BASE_DOMAIN}"
+  echo "download_host: ${DOWNLOAD_HOST}"
+  echo ""
+  echo "## tenants"
+  for i in $(seq 1 "${TENANTS}"); do
+    tenant="${SUFFIX}-${i}"
+    out_file="${OUT_DIR}/results/${tenant}.txt"
+    echo ""
+    echo "=== ${tenant} ==="
+    if [[ -f "${out_file}" ]]; then
+      awk '
+        BEGIN { sec="" }
+        /^## apikeys create$/ { sec="api"; next }
+        /^## preauthkeys create \(gateway\)$/ { sec="gw"; next }
+        /^## preauthkeys create \(workspace\)$/ { sec="ws"; next }
+        /^## / { sec="" }
+        sec=="api" && $0 ~ /^hskey-/ { print "api_key: " $0; sec="" }
+        sec=="gw" && $0 ~ /^hskey-/ { print "auth_key_gateway: " $0; sec="" }
+        sec=="ws" && $0 ~ /^hskey-/ { print "auth_key_workspace: " $0; sec="" }
+      ' "${out_file}"
+    else
+      echo "(missing ${out_file})"
+    fi
+
+    echo "client_scripts:"
+    for p in "linux.sh" "gateway.sh" "window.ps1"; do
+      url="https://${DOWNLOAD_HOST}/${tenant}/${p}"
+      if curl -fsS --max-time 10 "${url}" >/dev/null 2>&1; then
+        echo "  - ${p}: OK (${url})"
+      else
+        echo "  - ${p}: FAIL (${url})"
+      fi
+    done
+  done
+} > "${SUMMARY_FILE}"
+log_info "Da tong hop ket qua tat ca tenants: ${SUMMARY_FILE}"
