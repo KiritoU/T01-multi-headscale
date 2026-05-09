@@ -1,0 +1,23 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*.tmp
+
+# Logs
+*.log
+
+# Generated runtime stack
+/multi-tenants/
+
+# If you ever move generated stack elsewhere
+**/traefik/acme/
+**/acme.json
+
+# Secrets / env
+**/.env
+
+# Backups
+*.bak
+*.old
