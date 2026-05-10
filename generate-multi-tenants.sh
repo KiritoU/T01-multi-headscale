@@ -36,6 +36,7 @@ SUFFIX="${SUFFIX:-team}"
 BASE_DOMAIN="${BASE_DOMAIN:-network.ovncr.vn}"
 DOWNLOAD_HOST="${DOWNLOAD_HOST:-}"
 ACME_EMAIL="${ACME_EMAIL:-}"
+CF_DNS_API_TOKEN="${CF_DNS_API_TOKEN:-}"
 
 if [[ -z "${TENANTS}" ]]; then
   TENANTS="$(read_default "Nhap so luong tenants: " "")"
@@ -75,6 +76,10 @@ if [[ -d "${OUT_DIR}" ]] && [[ "${local_clear:-No}" != "Yes" ]] && [[ -f "${OUT_
   set -a
   source "${OUT_DIR}/.env"
   set +a
+fi
+
+if [[ -z "${CF_DNS_API_TOKEN}" ]]; then
+  CF_DNS_API_TOKEN="$(read_default "Nhap Cloudflare DNS API token (CF_DNS_API_TOKEN): " "")"
 fi
 
 mkdir -p "${OUT_DIR}"
@@ -228,10 +233,14 @@ services:
       - "--providers.docker.exposedByDefault=false"
       - "--certificatesresolvers.letsencrypt.acme.email=${ACME_EMAIL}"
       - "--certificatesresolvers.letsencrypt.acme.storage=/acme/acme.json"
-      - "--certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=web"
+      - "--certificatesresolvers.letsencrypt.acme.dnschallenge=true"
+      - "--certificatesresolvers.letsencrypt.acme.dnschallenge.provider=cloudflare"
+      - "--certificatesresolvers.letsencrypt.acme.dnschallenge.delaybeforecheck=10"
       - "--log.level=INFO"
       - "--api.dashboard=true"
       - "--api.insecure=true"
+    env_file:
+      - ./.env
     ports:
       - "80:80"
       - "443:443"
@@ -416,8 +425,8 @@ EOF
       pgbouncer:
         condition: service_started
     volumes:
-      - ./tenants/${tenant}/headscale/config.yaml:/etc/headscale/config.yaml:ro
-      - ./tenants/${tenant}/headscale/dns_records.json:/etc/headscale/dns_records.json:ro
+      - ./tenants/${tenant}/headscale/config.yaml:/etc/headscale/config.yaml
+      - ./tenants/${tenant}/headscale/dns_records.json:/etc/headscale/dns_records.json
       - ./tenants/${tenant}/headscale/data:/var/lib/headscale
       - ./ACL.json:/etc/headscale/ACL.json:ro
     labels:
@@ -439,10 +448,10 @@ EOF
     depends_on:
       - ${hs_container}
     volumes:
-      - ./tenants/${tenant}/headplane/config.yaml:/etc/headplane/config.yaml:ro
+      - ./tenants/${tenant}/headplane/config.yaml:/etc/headplane/config.yaml
       - ./tenants/${tenant}/headplane/data:/var/lib/headplane
-      - ./tenants/${tenant}/headscale/config.yaml:/etc/headscale/config.yaml:ro
-      - ./tenants/${tenant}/headscale/dns_records.json:/etc/headscale/dns_records.json:ro
+      - ./tenants/${tenant}/headscale/config.yaml:/etc/headscale/config.yaml
+      - ./tenants/${tenant}/headscale/dns_records.json:/etc/headscale/dns_records.json
       - /var/run/docker.sock:/var/run/docker.sock:ro
     labels:
       - "traefik.enable=true"
@@ -456,13 +465,20 @@ done
 cat > "${OUT_DIR}/.env" <<EOF
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
 PGBOUNCER_PASSWORD=${PGBOUNCER_PASSWORD}
+CF_DNS_API_TOKEN=${CF_DNS_API_TOKEN}
 EOF
+chmod 600 "${OUT_DIR}/.env" 2>/dev/null || true
 
 log_info "Da generate xong: ${OUT_DIR}"
 if ! command -v docker >/dev/null 2>&1; then
   log_err "Khong tim thay 'docker' trong PATH. Script da generate file, nhung khong the chay compose/verify/bootstrap."
   log_err "Hay cai Docker + Docker Compose v2 (lenh: 'docker compose'), sau do chay lai script."
   exit 127
+fi
+
+if [[ -z "${CF_DNS_API_TOKEN}" ]]; then
+  log_err "Thieu CF_DNS_API_TOKEN (Cloudflare DNS API token). Them vao multi-tenants/.env hoac export truoc khi chay."
+  exit 1
 fi
 
 log_info "Dang chay: docker compose up -d"
