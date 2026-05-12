@@ -654,6 +654,8 @@ for tenant in "${ok_tenants[@]}"; do
     set +e
     exec > >(tee -a "${out_file}") 2>&1
     echo "=== ${tenant} ==="
+    hp_host="headplane-${tenant}.${BASE_DOMAIN}"
+    echo "headplane: https://${hp_host}/admin"
     echo "timestamp: $(date -Is)"
     echo ""
 
@@ -684,7 +686,7 @@ for tenant in "${ok_tenants[@]}"; do
       echo ""
 
       echo "## preauthkeys create (gateway)"
-      if docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:gateway --reusable; then
+      if docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:gateway --reusable --expiration 365d; then
         log_info "[${tenant}] preauthkeys gateway OK"
       else
         log_err "[${tenant}] preauthkeys gateway FAIL"
@@ -692,7 +694,7 @@ for tenant in "${ok_tenants[@]}"; do
       echo ""
 
       echo "## preauthkeys create (workspace)"
-      if docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:workspace --reusable; then
+      if docker exec -i "${hs_container}" headscale preauthkeys create --user "${user_id}" --tags tag:workspace --reusable --expiration 365d; then
         log_info "[${tenant}] preauthkeys workspace OK"
       else
         log_err "[${tenant}] preauthkeys workspace FAIL"
@@ -730,6 +732,7 @@ chmod 600 "${SUMMARY_FILE}" 2>/dev/null || true
     out_file="${OUT_DIR}/results/${tenant}.txt"
     echo ""
     echo "=== ${tenant} ==="
+    echo "headplane: https://headplane-${tenant}.${BASE_DOMAIN}/admin"
     if [[ -f "${out_file}" ]]; then
       awk '
         BEGIN { sec="" }
